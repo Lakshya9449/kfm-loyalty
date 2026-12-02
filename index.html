@@ -129,13 +129,13 @@
     }
 
     .animate-fade-up {
-      animation: fadeSlideUp 0.24s ease-out forwards;
+      animation: fadeSlideUp 0.2s ease-out forwards;
     }
 
     .surface-card {
       background: #ffffff;
       border: 1px solid #e4e4e7;
-      box-shadow: 0 2px 10px rgba(24, 24, 27, 0.04);
+      box-shadow: 0 2px 8px rgba(24, 24, 27, 0.04);
       touch-action: pan-y;
     }
 
@@ -319,8 +319,8 @@
     const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
     const MAX_RAW_FILE_BYTES = 8 * 1024 * 1024;
     const MAX_STORED_DATAURL_CHARS = 650000;
-    const BILL_COOLDOWN_MS = 20 * 1000;
-    const DEMAND_COOLDOWN_MS = 20 * 1000;
+    const BILL_COOLDOWN_MS = 15 * 1000;
+    const DEMAND_COOLDOWN_MS = 15 * 1000;
 
     const INACTIVE_DAYS_LIMIT = 15;
     const REMINDER_DAYS_CYCLE = 7;
@@ -358,21 +358,6 @@
     };
 
     const isValidBillNoFormat = (billNo) => BILL_NO_REGEX.test(billNo);
-
-    const computePhotoHash = (dataUrl) => {
-      if (typeof dataUrl !== "string") return "";
-      let h1 = 0x811c9dc5;
-      let h2 = 0x01000193;
-      const step = Math.max(1, Math.floor(dataUrl.length / 4096));
-      for (let i = 0; i < dataUrl.length; i += step) {
-        const code = dataUrl.charCodeAt(i);
-        h1 ^= code;
-        h1 = Math.imul(h1, 0x01000193);
-        h2 ^= code + (i & 255);
-        h2 = Math.imul(h2, 0x85ebca6b);
-      }
-      return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
-    };
 
     const isSafeImageDataUrl = (url) => {
       if (typeof url !== "string") return false;
@@ -430,29 +415,7 @@
       } catch (e) {}
     };
 
-    // Subtle notification chime via Web Audio API (no external file needed)
-    const playNewBillChime = () => {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        const ctx = new AudioCtx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(784, ctx.currentTime);
-        osc.frequency.setValueAtTime(1046.5, ctx.currentTime + 0.12);
-        gain.gain.setValueAtTime(0.08, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.36);
-        setTimeout(() => ctx.close().catch(() => {}), 500);
-      } catch (e) {}
-    };
-
-    const triggerNewBillAlert = (bill) => {
-      playNewBillChime();
+    const showBrowserBillNotification = (bill) => {
       try {
         if ("Notification" in window && Notification.permission === "granted") {
           const amtText = bill.claimedAmount > 0 ? ` • ₹${bill.claimedAmount}` : "";
@@ -676,7 +639,6 @@
 
           if (mode === "admin") {
             setMode("customer");
-            document.title = `${STORE_NAME} — Scan & Earn`;
             try {
               window.history.pushState({ kfmGuard: true, step: 1 }, "");
             } catch (e) {}
@@ -731,10 +693,7 @@
 
             {mode === "admin" && (
               <button
-                onClick={() => {
-                  document.title = `${STORE_NAME} — Scan & Earn`;
-                  setMode("customer");
-                }}
+                onClick={() => setMode("customer")}
                 className="text-xs bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border border-zinc-300 px-3 py-2 rounded-lg font-semibold shrink-0"
               >
                 Customer View
@@ -756,7 +715,7 @@
     }
 
     // ==========================================
-    // CUSTOMER PORTAL (FAST, SIMPLE & NON-BORING)
+    // CUSTOMER PORTAL (FAST & SIMPLE)
     // ==========================================
     function CustomerPortal() {
       const initialPhone = (() => {
@@ -773,7 +732,6 @@
       const [billNumber, setBillNumber] = useState("");
       const [claimedAmount, setClaimedAmount] = useState("");
       const [previewImage, setPreviewImage] = useState(null);
-      const [previewHash, setPreviewHash] = useState("");
       const [uploading, setUploading] = useState(false);
       const [msg, setMsg] = useState(null);
       const [myBills, setMyBills] = useState([]);
@@ -972,6 +930,7 @@
               stars: 0,
               totalApprovedBills: 0,
               rewardsEarned: 0,
+              joinedAt: serverTimestamp(),
               lastActivityAt: serverTimestamp()
             };
             await setDoc(doc(db, "customers", cleanPhone), newProfile);
@@ -992,12 +951,10 @@
         try {
           const compressed = await compressBillImage(file);
           setPreviewImage(compressed);
-          setPreviewHash(computePhotoHash(compressed));
           setMsg(null);
         } catch (err) {
           e.target.value = "";
           setPreviewImage(null);
-          setPreviewHash("");
           setMsg({ type: "err", text: err.message });
         }
       };
@@ -1038,34 +995,25 @@
         try {
           await ensureCustomerAuth();
 
-          const dupQ = query(collection(db, "bill_submissions"), where("billNumber", "==", cleanBillNo));
-          const dupSnap = await getDocs(dupQ);
-          if (dupSnap.docs.some((d) => d.data().status !== "rejected")) {
-            setUploading(false);
-            return setMsg({ type: "err", text: `Bill No. ${cleanBillNo} pehle hi submit ho chuka hai.` });
-          }
-
           await addDoc(collection(db, "bill_submissions"), {
             phone: customer.phone,
             customerName: sanitizeText(customer.name, 40),
             billNumber: cleanBillNo,
             claimedAmount: amt,
             imageBase64: previewImage,
-            photoHash: previewHash || computePhotoHash(previewImage),
             status: "pending",
             starsAwarded: 0,
             createdAt: serverTimestamp()
           });
 
-          await updateDoc(doc(db, "customers", customer.phone), {
+          updateDoc(doc(db, "customers", customer.phone), {
             lastActivityAt: serverTimestamp()
-          });
+          }).catch(() => {});
 
           localStorage.setItem("kfm_last_bill_upload_ms", String(Date.now()));
           setBillNumber("");
           setClaimedAmount("");
           setPreviewImage(null);
-          setPreviewHash("");
           setMsg({
             type: "ok",
             text: "Bill submit ho gaya. Verification ke baad Star add ho jayega."
@@ -1262,7 +1210,7 @@
           {activePopup && (
             <div
               onClick={() => setActivePopup(null)}
-              className="fixed inset-0 bg-zinc-900/65 z-50 flex items-center justify-center p-4"
+              className="fixed inset-0 bg-zinc-900/75 z-50 flex items-center justify-center p-4"
             >
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -1341,7 +1289,7 @@
           {showHomeScreenModal && (
             <div
               onClick={() => setShowHomeScreenModal(false)}
-              className="fixed inset-0 bg-zinc-900/65 z-50 flex items-center justify-center p-4"
+              className="fixed inset-0 bg-zinc-900/75 z-50 flex items-center justify-center p-4"
             >
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -1730,7 +1678,7 @@
     }
 
     // ==========================================
-    // ADMIN PORTAL (RECENT CUSTOMERS + BILL ALERTS)
+    // ADMIN PORTAL (RECENTLY JOINED + FAST ALERTS)
     // ==========================================
     function AdminPortal() {
       const [unlocked, setUnlocked] = useState(() => isCurrentUserOwner());
@@ -1752,8 +1700,6 @@
       const [cleanupMode, setCleanupMode] = useState(false);
       const [deletingPhone, setDeletingPhone] = useState("");
       const [pendingBills, setPendingBills] = useState([]);
-      const [allBillsSnapshot, setAllBillsSnapshot] = useState([]);
-      const [approvedLedger, setApprovedLedger] = useState([]);
       const [customers, setCustomers] = useState([]);
       const [itemRequests, setItemRequests] = useState([]);
       const [starInputs, setStarInputs] = useState({});
@@ -1772,7 +1718,6 @@
         setUnlocked(false);
         setCleanupMode(false);
         setOwnerPassword("");
-        document.title = `${STORE_NAME} — Scan & Earn`;
         try {
           await signOut(auth);
           authInitPromise = null;
@@ -1835,18 +1780,13 @@
       useEffect(() => {
         if (!unlocked) {
           seenPendingIdsRef.current = null;
-          document.title = `${STORE_NAME} — Scan & Earn`;
           return;
         }
 
-        const unsub1 = onSnapshot(collection(db, "bill_submissions"), (snap) => {
-          const all = [];
+        const qBills = query(collection(db, "bill_submissions"), where("status", "==", "pending"));
+        const unsub1 = onSnapshot(qBills, (snap) => {
           const pending = [];
-          snap.forEach((d) => {
-            const item = { id: d.id, ...d.data() };
-            all.push(item);
-            if (item.status === "pending") pending.push(item);
-          });
+          snap.forEach((d) => pending.push({ id: d.id, ...d.data() }));
           pending.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
 
           if (seenPendingIdsRef.current === null) {
@@ -1860,31 +1800,20 @@
                 id: latest.id,
                 customerName: latest.customerName || "Customer",
                 billNumber: latest.billNumber,
-                claimedAmount: latest.claimedAmount || 0,
-                count: newlyArrived.length
+                claimedAmount: latest.claimedAmount || 0
               });
-              triggerNewBillAlert(latest);
+              showBrowserBillNotification(latest);
             }
           }
 
-          document.title =
-            pending.length > 0
-              ? `(${pending.length}) Naya Bill — ${STORE_NAME}`
-              : `${STORE_NAME} — Owner`;
-
           setPendingBills(pending);
-          setAllBillsSnapshot(all);
         });
 
         const unsub2 = onSnapshot(collection(db, "customers"), (snap) => {
           const list = [];
           snap.forEach((d) => list.push(d.data()));
-          // Sort by most recent activity/entry first (latest on top)
-          list.sort((a, b) => {
-            const bTime = Math.max(toMillisSafe(b.lastActivityAt) || 0, toMillisSafe(b.lastReminderAt) || 0);
-            const aTime = Math.max(toMillisSafe(a.lastActivityAt) || 0, toMillisSafe(a.lastReminderAt) || 0);
-            return bTime - aTime;
-          });
+          // Sort strictly by Recently Joined (latest joined first)
+          list.sort((a, b) => (toMillisSafe(b.joinedAt) || 0) - (toMillisSafe(a.joinedAt) || 0));
           setCustomers(list);
         });
 
@@ -1895,17 +1824,10 @@
           setItemRequests(list);
         });
 
-        const unsub4 = onSnapshot(collection(db, "approved_invoices"), (snap) => {
-          const list = [];
-          snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-          setApprovedLedger(list);
-        });
-
         return () => {
           unsub1();
           unsub2();
           unsub3();
-          unsub4();
         };
       }, [unlocked]);
 
@@ -1965,50 +1887,6 @@
         return 1;
       };
 
-      const getBillWarnings = (bill) => {
-        const warnings = [];
-        const bHash = bill.photoHash || computePhotoHash(bill.imageBase64 || "");
-
-        if (bill.claimedAmount > 0) {
-          const sameAmtOther = allBillsSnapshot.filter(
-            (other) =>
-              other.id !== bill.id &&
-              other.phone === bill.phone &&
-              other.status !== "rejected" &&
-              Number(other.claimedAmount || 0) === Number(bill.claimedAmount)
-          );
-          if (sameAmtOther.length > 0) {
-            warnings.push(
-              `Same customer ka ₹${bill.claimedAmount} ka bill pehle bhi aaya hai (${sameAmtOther[0].billNumber || "Bill"}) — double check karein.`
-            );
-          }
-        }
-
-        if (bHash) {
-          const samePhotoOther = allBillsSnapshot.filter((other) => {
-            if (other.id === bill.id || other.status === "rejected") return false;
-            const oHash = other.photoHash || computePhotoHash(other.imageBase64 || "");
-            return oHash && oHash === bHash;
-          });
-          if (samePhotoOther.length > 0) {
-            warnings.push(
-              `Bilkul same bill photo pehle bhi use hui hai (Bill No. ${samePhotoOther[0].billNumber || "N/A"}).`
-            );
-          }
-        }
-
-        const ledgerMatch = approvedLedger.find(
-          (item) => normalizeBillNo(item.billNumber) === normalizeBillNo(bill.billNumber)
-        );
-        if (ledgerMatch) {
-          warnings.push(
-            `Bill No. ${bill.billNumber} pehle hi ${ledgerMatch.customerName || ledgerMatch.phone} ke liye approve ho chuka hai!`
-          );
-        }
-
-        return warnings;
-      };
-
       const handleApprove = async (bill) => {
         if (!verifyCsrfToken(SESSION_CSRF_TOKEN)) return;
         const starsToGive = getStarsForBill(bill);
@@ -2017,14 +1895,6 @@
         }
 
         const cleanBill = normalizeBillNo(bill.billNumber);
-        const alreadyApproved = approvedLedger.find((item) => normalizeBillNo(item.billNumber) === cleanBill);
-        if (alreadyApproved) {
-          const proceed = window.confirm(
-            `⚠️ Alert: Bill No. ${cleanBill} pehle hi ${alreadyApproved.customerName || alreadyApproved.phone} ke liye approve ho chuka hai.\nKya phir bhi approve karna chahte hain?`
-          );
-          if (!proceed) return;
-        }
-
         const custRef = doc(db, "customers", bill.phone);
         const snap = await getDoc(custRef);
         const newStars = (snap.exists() ? snap.data().stars || 0 : 0) + starsToGive;
@@ -2040,17 +1910,14 @@
           starsAwarded: starsToGive
         });
 
-        try {
-          await setDoc(doc(db, "approved_invoices", cleanBill || bill.id), {
-            billNumber: cleanBill,
-            phone: bill.phone,
-            customerName: bill.customerName || "",
-            claimedAmount: Number(bill.claimedAmount || 0),
-            starsAwarded: starsToGive,
-            photoHash: bill.photoHash || computePhotoHash(bill.imageBase64 || ""),
-            approvedAt: serverTimestamp()
-          });
-        } catch (err) {}
+        setDoc(doc(db, "approved_invoices", cleanBill || bill.id), {
+          billNumber: cleanBill,
+          phone: bill.phone,
+          customerName: bill.customerName || "",
+          claimedAmount: Number(bill.claimedAmount || 0),
+          starsAwarded: starsToGive,
+          approvedAt: serverTimestamp()
+        }).catch(() => {});
 
         if (
           window.confirm(
@@ -2088,32 +1955,18 @@
         setRecheckResult(null);
 
         try {
-          const ledgerMatch = approvedLedger.find(
-            (item) => normalizeBillNo(item.billNumber) === cleanBill
-          );
-          const subMatches = allBillsSnapshot.filter(
-            (b) => normalizeBillNo(b.billNumber) === cleanBill
-          );
-
-          if (!ledgerMatch && subMatches.length === 0) {
-            const snapDirect = await getDoc(doc(db, "approved_invoices", cleanBill));
-            if (snapDirect.exists()) {
-              setRecheckResult({
-                billNumber: cleanBill,
-                foundApproved: true,
-                ledger: snapDirect.data(),
-                submissions: []
-              });
-              setRecheckLoading(false);
-              return;
-            }
-          }
+          const ledgerSnap = await getDoc(doc(db, "approved_invoices", cleanBill));
+          const subQ = query(collection(db, "bill_submissions"), where("billNumber", "==", cleanBill));
+          const subSnap = await getDocs(subQ);
+          const submissions = [];
+          subSnap.forEach((d) => submissions.push({ id: d.id, ...d.data() }));
+          submissions.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
 
           setRecheckResult({
             billNumber: cleanBill,
-            foundApproved: Boolean(ledgerMatch) || subMatches.some((s) => s.status === "approved"),
-            ledger: ledgerMatch || null,
-            submissions: subMatches.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))
+            foundApproved: ledgerSnap.exists() || submissions.some((s) => s.status === "approved"),
+            ledger: ledgerSnap.exists() ? ledgerSnap.data() : null,
+            submissions
           });
         } catch (err) {
           setRecheckResult({
@@ -2352,7 +2205,7 @@
             <div className="sunset-card rounded-2xl p-3.5 flex items-center justify-between gap-2 animate-fade-up">
               <div className="min-w-0">
                 <p className="text-xs font-extrabold text-zinc-950">
-                  🔔 Naya Bill Aaya ({liveAlertBanner.billNumber})
+                  Naya Bill Aaya ({liveAlertBanner.billNumber})
                 </p>
                 <p className="text-[11px] text-zinc-800 truncate">
                   {liveAlertBanner.customerName}
@@ -2433,7 +2286,6 @@
               ) : (
                 pendingBills.map((b) => {
                   const selectedStars = getStarsForBill(b);
-                  const warnings = getBillWarnings(b);
                   return (
                     <div key={b.id} className="surface-card rounded-2xl overflow-hidden">
                       <div className="p-4 border-b border-zinc-100 flex justify-between items-start">
@@ -2452,17 +2304,8 @@
                         </div>
                       </div>
 
-                      {warnings.length > 0 && (
-                        <div className="mx-3.5 mt-3 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
-                          <p className="font-bold">⚠️ Check Alert:</p>
-                          {warnings.map((w, idx) => (
-                            <p key={idx} className="text-[11px] leading-snug">• {w}</p>
-                          ))}
-                        </div>
-                      )}
-
                       {isSafeImageDataUrl(b.imageBase64) && (
-                        <div className="bg-zinc-900 flex flex-col items-center p-2.5 mt-3">
+                        <div className="bg-zinc-900 flex flex-col items-center p-2.5">
                           <img
                             src={b.imageBase64}
                             loading="lazy"
@@ -2582,7 +2425,7 @@
                   ) : recheckResult.foundApproved ? (
                     <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-950 space-y-1">
                       <p className="font-extrabold text-sm text-red-800">
-                        ⚠️ Pehle Approve Ho Chuka Hai — Bill No. {recheckResult.billNumber}
+                        Pehle Approve Ho Chuka Hai — Bill No. {recheckResult.billNumber}
                       </p>
                       {recheckResult.ledger && (
                         <>
@@ -2615,7 +2458,7 @@
                   ) : (
                     <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs text-zinc-800">
                       <p className="font-bold text-zinc-900">
-                        ✅ Fresh / Not Found — Bill No. {recheckResult.billNumber}
+                        Fresh / Not Found — Bill No. {recheckResult.billNumber}
                       </p>
                       <p className="text-[11px] text-zinc-600 mt-0.5">
                         Is Bill No. ka koi purana approved ya submitted record nahi mila.
@@ -2658,7 +2501,7 @@
                         : "bg-zinc-100 text-zinc-700"
                     }`}
                   >
-                    Recent ({customers.length})
+                    Joined ({customers.length})
                   </button>
                   <button
                     onClick={() => setCustomerFilter("reminder_7")}
